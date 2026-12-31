@@ -1,2 +1,33 @@
 ---
-# vars file for sa-jenkins-swarm-runner
+# Internal per-family package maps (do not use directly — override the lazy
+# defaults in defaults/main.yml instead, sa-java precedent).
+#
+# Flat OpenJDK 21 map — TWO floors drive it (verified live 2026-12-30):
+# 1. the swarm client jar manifest (Java-Version: 17),
+# 2. the CURRENT Jenkins master's served remoting agent classes are Java-21
+#    bytecode (class file 65.0): an openjdk17 agent dies with
+#    UnsupportedClassVersionError on connect. Agents joining a current
+#    master therefore need 21 even though the client jar itself would run
+#    on 17.
+#
+# Debian/Ubuntu noble+trixie ship openjdk-21-jdk; EL9 ships
+# java-21-openjdk-devel (-devel so a CI box also gets javac).
+#
+# Alpine: openjdk21-jre EXPLICITLY, not the virtual java-jre. The
+# generic/alpine319 box pins stale v3.18 repos while running 3.19.0
+# userland; there java-jre resolves to openjdk17 (below floor 2). The
+# repo-alignment task in tasks_java.yml brings the mirrors to the
+# installed release, where openjdk21-jre exists (21.0.6). sa-box-jenkins
+# could use the virtual name because its alpine master runs the DISTRO
+# jenkins (2.387.3, java 11 floor) — this role's agent joins a CURRENT
+# master and cannot. The headless variant is avoided (no libfontmanager,
+# sa-box-jenkins lesson).
+__swarm_java_packages:
+  Debian: openjdk-21-jdk
+  RedHat: java-21-openjdk-devel
+  Alpine: openjdk21-jre
+# Debian major-version override layer, mirroring sa-box-jenkins. Empty
+# today: noble and trixie both ship openjdk-21 natively, so no override is
+# needed. The layer exists so a future distro shipping a different default
+# only needs a version-keyed entry here.
+__swarm_java_packages_debian: {}

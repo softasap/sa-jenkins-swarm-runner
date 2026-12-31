@@ -1,0 +1,11 @@
+---
+roles: []
+collections:
+  - name: community.general
+    version: 10.5.0
+  - name: ansible.posix
+    version: 1.6.2
+  # the role's Windows branch (tasks_java_win.yml) is FQCN-upgraded; the
+  # collection is pinned so lint/module resolution passes without Windows
+  # infra
+  - name: ansible.windows

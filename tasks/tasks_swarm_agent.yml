@@ -1,64 +1,133 @@
-  - name: Jenkins Swarm Client | Create user
-    user:
-      name: "{{ agent_user }}"
-      shell: /bin/bash
-      system: yes
-      home: "{{ agent_install_dir }}"
-      groups: "{{ agent_groups | default(omit) }}"
-      append: yes
-    become: yes
-    tags: slave
+---
+# Alpine's busybox userland lacks useradd (shadow); the user module below
+# needs it. Distro families ship it already.
+- name: Swarm agent | Ensure shadow present (Alpine useradd prerequisite)
+  ansible.builtin.package:
+    name: shadow
+    state: present
+  when: ansible_os_family == "Alpine"
+  become: true
+  tags: slave
 
-  - name: Jenkins Swarm Client | Create agent directory
-    file: path="{{ agent_install_dir }}" owner="{{ agent_user }}" state="directory"
-    become: yes
-    tags: slave
+- name: Swarm agent | Create user
+  ansible.builtin.user:
+    name: "{{ agent_user }}"
+    shell: /bin/bash
+    system: true
+    home: "{{ agent_install_dir }}"
+    groups: "{{ agent_groups | default(omit) }}"
+    append: true
+  become: true
+  tags: slave
 
-  - name: Jenkins Swarm Client | Create directory
-    file: path="{{ agent_install_dir }}" state=directory owner="{{ agent_user }}" group=root
-    become: yes
-    tags: slave
+# merged legacy duplicate; agent_home/tmp is the client JVM's -Djava.io.tmpdir
+# (see templates): Jenkins's TemporarySpaceMonitor marks agents offline when
+# java.io.tmpdir sits on a small /tmp tmpfs (debian trixie default, the
+# generic/alpine319 box) — observed live 2026-12-30.
+- name: Swarm agent | Create agent directory
+  ansible.builtin.file:
+    path: "{{ agent_install_dir }}"
+    state: directory
+    owner: "{{ agent_user }}"
+    group: root
+    mode: "0755"
+  become: true
+  tags: slave
+- name: Swarm agent | Create disk-backed tmpdir for the client JVM
+  ansible.builtin.file:
+    path: "{{ agent_install_dir }}/tmp"
+    state: directory
+    owner: "{{ agent_user }}"
+    # no explicit group: on alpine the system user may exist without a
+    # matching group ("failed to look up group jenkins") — owner-writable
+    # 0700 is all the client JVM needs
+    mode: "0700"
+  become: true
+  tags: slave
 
-  - name: Jenkins Swarm Client | Download Swarm client
-    get_url:
-       url: "https://repo.jenkins-ci.org/releases/org/jenkins-ci/plugins/swarm-client/{{ agent_version }}/swarm-client-{{ agent_version }}.jar"
-       dest: "{{ agent_install_dir }}/swarm-client-{{ agent_version }}.jar"
-       mode: 0644
-       owner: "root"
-       group: "root"
-    become: yes
-    tags: slave
+# The release is published with a .sha256 sidecar (verified live
+# 2026-12-30) — fetch it first and pin the download to it.
+- name: Swarm agent | Fetch swarm client checksum sidecar
+  ansible.builtin.uri:
+    url: "{{ agent_download_base }}/{{ agent_version }}/swarm-client-{{ agent_version }}.jar.sha256"
+    return_content: true
+  register: __swarm_client_sha256
+  changed_when: false
+  tags: slave
 
-  - name: Jenkins Swarm Client | Install upstart script for Swarm client
-    template:
-      src: "{{ role_dir }}/templates/swarm-client.conf.j2"
-      dest: /etc/init/swarm.conf
-      owner: root
-      group: root
-      mode:  0644
-    become: yes
-    when: ansible_service_mgr == "upstart"
-    tags: slave
+- name: Swarm agent | Download Swarm client
+  ansible.builtin.get_url:
+    url: "{{ agent_download_base }}/{{ agent_version }}/swarm-client-{{ agent_version }}.jar"
+    dest: "{{ agent_install_dir }}/swarm-client-{{ agent_version }}.jar"
+    checksum: "sha256:{{ __swarm_client_sha256.content | trim }}"
+    mode: "0644"
+    owner: root
+    group: root
+  become: true
+  notify:
+    - Reload systemd
+    - Restart swarm client
+  tags: slave
 
-  - name: Jenkins Swarm Client | Install systemd service script for Swarm client
-    template:
-      src: '{{ role_dir }}/templates/swarm-client.service.j2'
-      dest: '/etc/systemd/system/swarm-client.service'
-      owner: root
-      group: root
-      mode: '0644'
-    become: yes
-    when: ansible_service_mgr == "systemd"
-    tags: slave
+- name: Swarm agent | Install upstart script for Swarm client
+  ansible.builtin.template:
+    src: swarm-client.conf.j2
+    dest: /etc/init/swarm.conf
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  when: ansible_service_mgr == "upstart"
+  tags: slave
 
-  - name: Jenkins Swarm Client | Reload systemd service
-    command: "/bin/systemctl daemon-reload"
-    become: yes
-    when: ansible_service_mgr == "systemd"
-    tags: slave
+- name: Swarm agent | Install systemd service script for Swarm client
+  ansible.builtin.template:
+    src: swarm-client.service.j2
+    dest: /etc/systemd/system/swarm-client.service
+    owner: root
+    group: root
+    # the unit embeds the join secret (cd_pwd) — root-only readable
+    mode: "0600"
+  become: true
+  when: ansible_service_mgr == "systemd"
+  no_log: true
+  notify:
+    - Reload systemd
+    - Restart swarm client
+  tags: slave
 
-  - name: Jenkins Swarm Client | Restart Swarm client
-    service: name=swarm-client state=restarted enabled=yes
-    when: docker_test is not defined
-    become: yes
-    tags: slave
+- name: Swarm agent | Install OpenRC conf.d for Swarm client (secrets, 0600)
+  ansible.builtin.template:
+    src: swarm-client.confd.j2
+    dest: /etc/conf.d/swarm-client
+    owner: root
+    group: root
+    mode: "0600"
+  become: true
+  when: ansible_service_mgr == "openrc"
+  no_log: true
+  notify:
+    - Restart swarm client
+  tags: slave
+
+- name: Swarm agent | Install OpenRC init script for Swarm client
+  ansible.builtin.template:
+    src: swarm-client.initd.j2
+    dest: /etc/init.d/swarm-client
+    owner: root
+    group: root
+    # OpenRC requires the executable bit; secrets live in conf.d (0600)
+    mode: "0755"
+  become: true
+  when: ansible_service_mgr == "openrc"
+  notify:
+    - Restart swarm client
+  tags: slave
+
+- name: Swarm agent | Enable Swarm client service
+  ansible.builtin.service:
+    name: swarm-client
+    enabled: true
+  become: true
+  when: ansible_service_mgr in ["systemd", "openrc"]
+  tags: slave

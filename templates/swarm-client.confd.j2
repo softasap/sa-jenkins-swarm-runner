@@ -1,0 +1,15 @@
+# OpenRC per-service configuration for the swarm client agent.
+# Secrets live here (mode 0600) — the init script itself must be executable
+# (OpenRC requirement) and stays secret-free.
+SWARM_JAR="{{ agent_install_dir }}/swarm-client-{{ agent_version }}.jar"
+SWARM_MASTER="{{ cd_address }}"
+SWARM_EXECUTORS="{{ cd_slave_executors }}"
+SWARM_FSROOT="{{ agent_install_dir }}"
+SWARM_USERNAME="{{ cd_user }}"
+SWARM_PASSWORD="{{ cd_pwd }}"
+SWARM_LABELS="{{ cd_env | default('unknownenv') }}"
+SWARM_NAME="{{ ansible_nodename }}"
+SWARM_EXTRA_PARAMS="{{ agent_extra_params }}"
+HOSTNAME="{{ ansible_nodename }}"
+HOME="{{ agent_install_dir }}"
+JAVA_OPTS="-Xmx2048M -Dfile.encoding=UTF-8 -Djava.io.tmpdir={{ agent_install_dir }}/tmp"
