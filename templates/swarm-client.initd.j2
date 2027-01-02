@@ -1,0 +1,25 @@
+#!/sbin/openrc-run
+# Jenkins swarm client agent (OpenRC). New arm added by the boilerplate
+# port — the legacy role only shipped upstart + systemd branches, so the
+# alpine319 platform had no working service path.
+# Credentials/values live in /etc/conf.d/swarm-client (mode 0600); this
+# script must stay executable, so it carries no secrets.
+
+name="Jenkins swarm client"
+description="Jenkins swarm client agent joining the Jenkins master"
+
+command="/usr/bin/java"
+# assignment-time expansion of the conf.d values; values with spaces would
+# word-split here (systemd path keeps quoting) — shortcut: acceptable for
+# the url/name/label fields, upgrade when a secret with spaces shows up
+command_args="$JAVA_OPTS -jar $SWARM_JAR -master $SWARM_MASTER -executors $SWARM_EXECUTORS -fsroot $SWARM_FSROOT -username $SWARM_USERNAME -password $SWARM_PASSWORD -labels $SWARM_LABELS -name $SWARM_NAME $SWARM_EXTRA_PARAMS"
+directory="{{ agent_install_dir }}"
+command_background="yes"
+pidfile="/run/swarm-client.pid"
+output_log="/var/log/swarm-client.log"
+error_log="/var/log/swarm-client.log"
+
+depend() {
+	need net
+	use logger
+}

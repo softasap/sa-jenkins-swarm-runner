@@ -1,11 +1,29 @@
 ---
 # defaults file for sa-jenkins-swarm-runner
-role_dir: "{{role_path}}"
+role_dir: "{{ role_path }}"
 
 option_install_java: true
 
-agent_version: "3.15"
-agent_extra_params: "-disableClientsUniqueId -mode exclusive"
+# Jenkins swarm client release. The legacy 3.15 pin (2018) was stale: the
+# 3.x line ended at 3.51 and the project moved to Jenkins-core-style
+# versions (verified live 2026-12-30 against repo.jenkins-ci.org
+# maven-metadata.xml; current release 1258.vda_14ddda_0613).
+# The current client requires Java 17+ (jar manifest Java-Version: 17,
+# built on JDK 21) — the OpenJDK 21 family map below clears that floor.
+agent_version: "1258.vda_14ddda_0613"
+# Artifact endpoint, parameterized from the legacy URL pattern. The jar and
+# its .sha256 sidecar are verified against the live repo on every download.
+agent_download_base: "https://repo.jenkins-ci.org/releases/org/jenkins-ci/plugins/swarm-client"
+
+# -deleteExistingClients is required with the current client line for
+# restart-safe rejoin: on reconnect the client re-creates its agent and the
+# master answers 409 for an existing name, which loops forever otherwise
+# (observed live 2026-12-30, converge r3).
+# -webSocket carries the remoting channel over the HTTP port; without it
+# the client needs the master's inbound TCP agent port
+# (tcpSlaveAgentListener — disabled by default on modern LTS, observed
+# live: "Could not resolve JNLP agent endpoint", converge r3).
+agent_extra_params: "-disableClientsUniqueId -deleteExistingClients -webSocket -mode exclusive"
 cd_address: https://cd.your.address
 cd_slave_executors: 1
 cd_env: swarm
@@ -15,24 +33,14 @@ agent_install_dir: /opt/jenkins
 
 # specify user on your mothership jenkins
 cd_user: "{{ cd_env }}-builder"
-# specify user passwprd on your mothership jenkins
+# specify user password on your mothership jenkins
 cd_pwd: ""
 
 
 ############# java ##################
 
-java_version: 8
-
-option_validate_checksum: false
-option_accept_non_oracle_mirror: false
-
-alternative_java_6_7_mirror: "ftp://ftp.slackware.com/.1/funtoo/distfiles/oracle-java/"
-
-java_debian_install_method: installer # source
-
-java_download_folder: /usr/src
-java_folder: /usr/lib/jvm
-java_alias: "java-{{ java_version }}-oracle"
-
-known_hashes:
-  "jdk-7u80-linux-x64.tar.gz": "sha256:bad9a731639655118740bee119139c1ed019737ec802a630dd7ad7aab4309623"
+# Distro-tracked OpenJDK family map (see vars/main.yml for the reasoning).
+# The legacy java_version: 8 default (webupd8/oracle era) is dead; current
+# swarm clients need Java 17+ and the softasap master role (sa-box-jenkins)
+# runs OpenJDK 21.
+java_version: 21

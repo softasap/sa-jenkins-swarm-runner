@@ -1,0 +1,129 @@
+---
+# RULE: no play-level become. Role tasks escalate individually; pre-tasks
+# needing root carry their own become: true (not inherited by include_role).
+#
+# Three-play shape: (1) shared bootstrap, (2) companion Jenkins master
+# (full-join GOLD target — sa-box-jenkins local sibling + swarm plugin),
+# (3) role under test joining the master from every agent platform.
+#
+# gather_facts is off and python is bootstrapped inline: the generic/alpine319
+# box ships v3.18 repos with a stale index and molecule's own silent python
+# bootstrap can roll back (apk transactional errors), leaving no python3 for
+# the first setup gather.
+- name: Bootstrap hosts
+  hosts: all
+  gather_facts: false
+
+  pre_tasks:
+    - name: Bootstrap python3 for Ansible (fresh boxes without it)
+      ansible.builtin.raw: |
+        command -v /usr/bin/python3 >/dev/null 2>&1 && exit 0
+        if command -v apk >/dev/null 2>&1; then apk update && apk add python3; \
+        elif command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y --no-install-recommends python3; \
+        elif command -v dnf >/dev/null 2>&1; then dnf install -y python3; \
+        else echo "no known package manager for python3 bootstrap"; exit 1; fi
+      become: true
+      changed_when: false
+
+    - name: Gather facts
+      ansible.builtin.setup:
+
+    - name: Display pre-task message
+      ansible.builtin.debug:
+        msg: "Pre tasks section for {{ ansible_host }}"
+
+    - name: Set default facts
+      ansible.builtin.set_fact:
+        remote_ip_address: "{{ ansible_host }}"
+
+    # fresh generic boxes (seen on generic/rocky9) self-reboot mid-run when
+    # converge collides with first-boot background activity. rc 124 = still
+    # running after 300s: FAIL — rc 127 (no cloud-init) passes.
+    - name: Wait for cloud-init to settle on freshly created boxes
+      ansible.builtin.shell: timeout 300 cloud-init status --wait
+      changed_when: false
+      register: cloud_init_settle
+      failed_when: cloud_init_settle.rc == 124
+
+    # cloud images ship months-old apt lists — refresh before the roles
+    # install packages. cache_valid_time keeps idempotence green;
+    # retries ride out unattended-upgrades holding the dpkg lock.
+    - name: Refresh apt package lists
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 86400
+      become: true
+      retries: 5
+      delay: 30
+      register: apt_refresh
+      until: apt_refresh is not failed
+      when: ansible_pkg_mgr == 'apt'
+
+# Companion master: proven same-day conversion (see session note
+# 2026-12-30-sa-box-jenkins-boilerplate-upgrade.md). Its own defaults are
+# used as-is; the swarm plugin is installed by a second pass through the
+# role's own plugins.yml flow (idempotent installed-plugins check).
+- name: Provision Jenkins master companion (full-join GOLD target)
+  hosts: jenkins-master
+
+  tasks:
+    - name: Provision master via companion role
+      ansible.builtin.include_role:
+        name: sa-box-jenkins
+      vars:
+        # sa-box-jenkins convention: java_version defined => install the
+        # family-map JDK. The fresh master VM has no java and the jenkins
+        # deb's wrapper script refuses to start without it
+        # ("failed to find a valid Java installation", converge r1).
+        java_version: true
+
+    - name: Master | Get Jenkins crumb (sa-box-jenkins pattern)
+      ansible.builtin.uri:
+        user: "{{ jenkins_admin_user }}"
+        password: "{{ jenkins_admin_password }}"
+        force_basic_auth: true
+        url: "http://127.0.0.1:{{ jenkins_port | default(8080) }}/crumbIssuer/api/json"
+        return_content: true
+        status_code: [200, 503]
+      register: crumb_token
+      changed_when: false
+      no_log: true
+      # 503 + "Please wait..." body = jenkins still booting
+      until: crumb_token.status == 200 and crumb_token.content.find('Please wait while Jenkins is getting ready') == -1
+      retries: 60
+      delay: 5
+
+    - name: Master | Set crumb token
+      ansible.builtin.set_fact:
+        jenkins_crumb_token: "{{ crumb_token.json.crumbRequestField }}={{ crumb_token.json.crumb }}"
+        jenkins_crumb_token_header: "{{ crumb_token.json.crumbRequestField }}:{{ crumb_token.json.crumb }}"
+
+    # second pass installs ONLY swarm (idempotent installed-plugins check
+    # skips everything the first pass already installed), including the
+    # restart-if-required + port wait flow
+    - name: Master | Install swarm plugin via companion role plugin flow
+      ansible.builtin.include_role:
+        name: sa-box-jenkins
+        tasks_from: plugins.yml
+      vars:
+        jenkins_plugins:
+          - swarm
+
+# Role under test: the swarm client agents join the master. The client
+# retries indefinitely (default -1), but the master converges FIRST so the
+# join succeeds within the converge play itself.
+- name: Apply role under test (swarm agents join the master)
+  hosts: agents
+
+  tasks:
+    - name: Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    - name: Apply role under test
+      ansible.builtin.include_role:
+        name: "{{ role_under_test }}"
+      vars:
+        cd_address: "http://{{ hostvars['jenkins-master'].ansible_host }}:{{ hostvars['jenkins-master'].jenkins_port | default(8080) }}"
+        cd_user: "{{ jenkins_master_admin_user }}"
+        cd_pwd: "{{ jenkins_master_admin_password }}"
