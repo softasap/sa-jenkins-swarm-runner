@@ -1,7 +1,7 @@
 sa-jenkins-swarm-runner
 =======================
 
-[![CI](https://github.com/softasap/sa-jenkins-swarm-runner/actions/workflows/ci.yml/badge.svg)](https://github.com/softasap/sa-jenkins-swarm-runner/actions/workflows/ci.yml)
+[![Build Status](https://github.com/softasap/sa-jenkins-swarm-runner/workflows/CI/badge.svg?event=push)](https://github.com/softasap/sa-jenkins-swarm-runner/actions?query=workflow%3ACI)
 
 
 Basic role for jenkins runners based on swarm client plugin
