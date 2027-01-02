@@ -164,6 +164,14 @@ Upgrades and drops vs the legacy role
 - The galaxy usage example above also fixes the legacy README's
   copy-paste (`softasap.sa-nginx` → this role's galaxy name).
 
+## Migration notes
+
+### From 1.1.0
+
+If you migrate from 1.1.0, grep your playbooks for the variables below — setting any of them now has no effect.
+
+- `option_validate_checksum`, `option_accept_non_oracle_mirror` — removed. Never read by any task, so setting them had no effect; the swarm client download now always verifies the published sha256 sidecar.
+
 Copyright and license
 ---------------------
 
