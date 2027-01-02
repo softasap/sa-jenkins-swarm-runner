@@ -1,56 +1,53 @@
---- # 2.4.0
-  - block:
+---
+# Legacy logic kept: install a distro-tracked JDK, version-aware — the
+# legacy java 7/8 family defaults are dead (webupd8 era). The flat OpenJDK
+# 21 family map covers the current matrix and clears BOTH floors: the swarm
+# client jar's own manifest floor (Java-Version: 17) and the current
+# Jenkins master's served remoting agent classes (class-file 65.0 = Java
+# 21 bytecode — observed live 2026-12-30: openjdk17 agents die with
+# UnsupportedClassVersionError on connect).
+- name: Java | Resolve java package per family
+  ansible.builtin.set_fact:
+    java_package: "{{ __swarm_java_packages_debian[ansible_distribution_major_version]
+      | default(__swarm_java_packages[ansible_os_family]) }}"
+  when: java_package is not defined
 
-    - block:
+# generic/alpine319 box quirk (sa-etherpad/fail2ban lesson): the userland
+# is 3.19.0 but the box pins stale v3.18 apk repos, where the newest JDK is
+# 17. Align the mirror URLs with the INSTALLED release before installing —
+# no-op on honest boxes, and it un-breaks every later apk install too.
+- name: Java | Align apk repos with the installed alpine release
+  ansible.builtin.replace:
+    path: /etc/apk/repositories
+    regexp: '/alpine/v([0-9.]+)/'
+    replace: '/alpine/v{{ ansible_distribution_version.split(".")[0:2] | join(".") }}/'
+  register: __swarm_apk_repos
+  changed_when: __swarm_apk_repos.changed
+  when: ansible_os_family == "Alpine"
+  become: true
+  tags:
+    - java
 
-        - name: Set 8 defaults
-          set_fact:
-            java_package: "java-1.8.0-openjdk"
+- name: Java | Refresh apk index after repo alignment
+  community.general.apk:
+    update_cache: true
+  when:
+    - ansible_os_family == "Alpine"
+    - __swarm_apk_repos.changed
+  become: true
+  tags:
+    - java
 
-      when: ansible_distribution == 'Fedora'
-
-    - block:
-
-        - name: Set 7 defaults
-          set_fact:
-            java_package: "java-1.7.0-openjdk"
-          when: ansible_distribution_version.split('.')[0] in ['6']
-
-        - name: Set 8 defaults
-          set_fact:
-            java_package: "java-1.8.0-openjdk"
-          when: ansible_distribution_version.split('.')[0] in ['7']
-
-      when: ansible_os_family == 'RedHat'
-
-    - block:
-
-        - name: Set 7 defaults
-          set_fact:
-            java_package: "openjdk-7-jdk"
-          when: ansible_distribution_version.split('.')[0] in ['12', '14']
-
-        - name: Set 8 defaults
-          set_fact:
-            java_package: "openjdk-8-jdk"
-          when: ansible_distribution_version.split('.')[0] in ['16']
-
-        - name: Set 11 defaults
-          set_fact:
-            java_package: "openjdk-11-jdk"
-          when: ansible_distribution_version.split('.')[0] in ['18']
-
-      when: ansible_os_family == 'Debian' and ansible_distribution == 'Ubuntu'
-
-    when: java_package is not defined
-
-  - name: Java | Install package
-    package:
-      name: "{{ java_package }}"
-      state: present
-    become: yes
-    tags:
-      - java
-
-
-
+- name: Java | Install package
+  ansible.builtin.package:
+    name: "{{ java_package }}"
+    state: present
+  retries: 3
+  register: result
+  until: result is not failed
+  become: true
+  # a java change must roll the agent process, or the old JVM keeps running
+  notify:
+    - Restart swarm client
+  tags:
+    - java

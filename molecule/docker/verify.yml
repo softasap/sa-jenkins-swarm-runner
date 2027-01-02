@@ -1,0 +1,95 @@
+---
+# Docker scenario verifies the MASTER-LESS GOLD evidence: java present at
+# the client floor, the pinned jar executes (--help), the unit is rendered
+# and enabled. The service is intentionally NOT started (docker_test
+# convention: no master to join inside the scenario) and the join itself is
+# proven in the default libvirt scenario.
+- name: Verify swarm client (docker, master-less)
+  hosts: all
+  gather_facts: true
+  become: true
+  tasks:
+    - name: Verify | Report installed java version
+      ansible.builtin.command: /usr/bin/java -version
+      register: swarm_java_version
+      changed_when: false
+
+    - name: Verify | Show java version
+      ansible.builtin.debug:
+        msg: "{{ swarm_java_version.stderr | default(swarm_java_version.stdout) }}"
+
+    - name: Verify | Assert java meets the current client floor (17)
+      ansible.builtin.assert:
+        that:
+          - swarm_java_version.stderr | default('') is match('.*version "[0-9]+')
+          - ((swarm_java_version.stderr | default('')).split('"')[1].split('.')[0] | int) >= 17
+        fail_msg: "installed java is below the swarm client floor of 17"
+        success_msg: "java satisfies the swarm client floor of 17"
+
+    - name: Verify | Locate the installed swarm client jar
+      ansible.builtin.find:
+        paths: /opt/jenkins
+        patterns: 'swarm-client-*.jar'
+        file_type: file
+      register: swarm_jar_found
+      changed_when: false
+
+    - name: Verify | Swarm client jar executes (functional acceptance)
+      ansible.builtin.command: >-
+        /usr/bin/java -jar {{ swarm_jar_found.files[0].path }} --help
+      register: swarm_client_help
+      changed_when: false
+
+    - name: Verify | Assert swarm client help output
+      ansible.builtin.assert:
+        that:
+          - "'-master' in swarm_client_help.stdout or '-master' in swarm_client_help.stderr"
+        fail_msg: "swarm client jar did not execute its help screen"
+        success_msg: "swarm client jar executes (help screen served)"
+
+    - name: Verify | Extract swarm client version from the jar metadata
+      ansible.builtin.command: >-
+        python3 -c "import zipfile;props=dict(l.split('=',1) for l in
+        zipfile.ZipFile('{{ swarm_jar_found.files[0].path }}').read('META-INF/maven/org.jenkins-ci.plugins/swarm-client/pom.properties').decode().splitlines()
+        if '=' in l);print(props['version'])"
+      register: swarm_jar_version
+      changed_when: false
+
+    - name: Verify | Assert jar filename and embedded metadata agree (download pin held)
+      vars:
+        __swarm_filename_version: "{{ swarm_jar_found.files[0].path.split('/')[-1].split('swarm-client-')[1].removesuffix('.jar') }}"
+      ansible.builtin.assert:
+        that:
+          - swarm_jar_found.files | length == 1
+          - swarm_jar_version.stdout | trim == __swarm_filename_version
+        fail_msg: "jar metadata {{ swarm_jar_version.stdout | trim }} != pinned filename {{ __swarm_filename_version }}"
+        success_msg: "swarm client jar {{ __swarm_filename_version }} verified (filename matches embedded maven metadata)"
+
+    - name: Verify | Stat rendered systemd unit
+      ansible.builtin.stat:
+        path: /etc/systemd/system/swarm-client.service
+      register: swarm_unit
+      when: ansible_service_mgr == "systemd"
+
+    - name: Verify | Assert unit rendered root-only (embeds the join secret)
+      ansible.builtin.assert:
+        that:
+          - swarm_unit.stat.exists
+          - swarm_unit.stat.mode == '0600'
+        fail_msg: "swarm-client unit missing or wrongly permissioned"
+        success_msg: "swarm-client unit rendered root-only"
+      when: ansible_service_mgr == "systemd"
+
+    - name: Verify | Assert swarm-client service enabled
+      ansible.builtin.command: systemctl is-enabled swarm-client
+      register: swarm_enabled
+      changed_when: false
+      when: ansible_service_mgr == "systemd"
+
+    - name: Verify | Assert enablement holds
+      ansible.builtin.assert:
+        that:
+          - swarm_enabled.stdout | trim == 'enabled'
+        fail_msg: "swarm-client systemd service not enabled"
+        success_msg: "swarm-client systemd service enabled"
+      when: ansible_service_mgr == "systemd"

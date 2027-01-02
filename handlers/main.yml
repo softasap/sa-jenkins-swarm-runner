@@ -1,2 +1,20 @@
 ---
-# handlers file for sa-jenkins-swarm-runner
+# Handler chain order matters: unit render → daemon-reload → restart.
+# Handlers only run when notified, so the second converge (nothing changes)
+# stays changed=0 — the legacy unconditional daemon-reload always reported
+# changed and broke idempotence.
+- name: Reload systemd
+  ansible.builtin.systemd:
+    daemon_reload: true
+  become: true
+  when: ansible_service_mgr == "systemd"
+
+- name: Restart swarm client
+  ansible.builtin.service:
+    name: swarm-client
+    state: restarted
+  become: true
+  # docker convention: containers may lack usable systemd; the docker
+  # scenario asserts the rendered unit + enablement instead (master-less
+  # join — see molecule/docker).
+  when: docker_test is not defined

@@ -1,0 +1,264 @@
+---
+# Verifier for the full-join GOLD: the companion Jenkins master ran during
+# converge (sa-box-jenkins + swarm plugin), and every agent platform joined
+# it. Play 1 collects master-side evidence; play 2 asserts, per agent, the
+# join (node online with executors), the installed java (floor 17 — the
+# current client's manifest floor), the pinned jar version, service
+# enablement/activeness, and a restart-safe rejoin.
+- name: Verify | Master-side evidence
+  hosts: jenkins-master
+  gather_facts: false
+  tasks:
+    - name: Verify | Jenkins computer list (joined agents)
+      ansible.builtin.uri:
+        user: "{{ jenkins_admin_user }}"
+        password: "{{ jenkins_admin_password }}"
+        force_basic_auth: true
+        url: "http://127.0.0.1:{{ jenkins_port | default(8080) }}/computer/api/json?tree=computer[displayName,offline,numExecutors]"
+        return_content: true
+      register: swarm_computers
+      changed_when: false
+      no_log: true
+
+    - name: Verify | Show joined computers
+      ansible.builtin.debug:
+        msg: "{{ swarm_computers.json.computer | map(attribute='displayName') | list }}
+              (offline: {{ swarm_computers.json.computer | selectattr('offline', '==', true) | map(attribute='displayName') | list }})"
+
+    - name: Verify | Swarm plugin installed on master
+      ansible.builtin.uri:
+        user: "{{ jenkins_admin_user }}"
+        password: "{{ jenkins_admin_password }}"
+        force_basic_auth: true
+        url: "http://127.0.0.1:{{ jenkins_port | default(8080) }}/pluginManager/api/json?tree=plugins[shortName,version]"
+        return_content: true
+      register: swarm_master_plugins
+      changed_when: false
+      no_log: true
+
+    - name: Verify | Assert swarm plugin present on master
+      ansible.builtin.assert:
+        that:
+          - "'swarm' in swarm_master_plugins.json.plugins | map(attribute='shortName') | list"
+        fail_msg: "swarm plugin is not installed on the master"
+        success_msg: "swarm plugin installed on the master"
+
+    # Executor round-trip: a label-pinned freestyle job proves an actual
+    # build RUNS on a swarm agent (not just registration).
+    - name: Verify | Get Jenkins crumb for script console
+      ansible.builtin.uri:
+        user: "{{ jenkins_admin_user }}"
+        password: "{{ jenkins_admin_password }}"
+        force_basic_auth: true
+        url: "http://127.0.0.1:{{ jenkins_port | default(8080) }}/crumbIssuer/api/json"
+        return_content: true
+      register: swarm_verify_crumb
+      changed_when: false
+      no_log: true
+
+    - name: Verify | Create + trigger swarm-label acceptance job
+      vars:
+        __swarm_job_xml: |-
+          <?xml version='1.1' encoding='UTF-8'?>
+          <project>
+            <actions/>
+            <description>swarm agent executor round-trip acceptance</description>
+            <keepDependencies>false</keepDependencies>
+            <properties/>
+            <scm class="hudson.scm.NullSCM"/>
+            <canRoam>false</canRoam>
+            <disabled>false</disabled>
+            <triggers/>
+            <concurrentBuild>false</concurrentBuild>
+            <builders>
+              <hudson.tasks.Shell>
+                <command>echo swarm-agent-acceptance-on-$NODE_NAME</command>
+              </hudson.tasks.Shell>
+            </builders>
+            <publishers/>
+            <buildWrappers/>
+          </project>
+        __swarm_job_groovy: |-
+          def xml = '''{{ __swarm_job_xml }}'''
+          def p = jenkins.model.Jenkins.get()
+          def existing = p.getItem('swarm-acceptance')
+          if (existing == null) {
+            p.createProjectFromXML('swarm-acceptance', new java.io.ByteArrayInputStream(xml.getBytes('UTF-8')))
+          } else {
+            existing.updateByXml(new javax.xml.transform.stream.StreamSource(new java.io.StringReader(xml)))
+          }
+          def job = p.getItem('swarm-acceptance')
+          job.setAssignedLabel(p.getLabel('swarm'))
+          job.scheduleBuild2(0)
+          println 'TRIGGERED'
+      ansible.builtin.uri:
+        user: "{{ jenkins_admin_user }}"
+        password: "{{ jenkins_admin_password }}"
+        force_basic_auth: true
+        url: "http://127.0.0.1:{{ jenkins_port | default(8080) }}/scriptText"
+        method: POST
+        body: "script={{ __swarm_job_groovy | urlencode }}"
+        headers:
+          Content-Type: application/x-www-form-urlencoded
+          Jenkins-Crumb: "{{ swarm_verify_crumb.json.crumb }}"
+          Cookie: "{{ swarm_verify_crumb.set_cookie }}"
+        return_content: true
+      register: swarm_job_trigger
+      changed_when: false
+      no_log: true
+      failed_when: "'TRIGGERED' not in swarm_job_trigger.content"
+
+    - name: Verify | Wait for the acceptance build to finish
+      ansible.builtin.uri:
+        user: "{{ jenkins_admin_user }}"
+        password: "{{ jenkins_admin_password }}"
+        force_basic_auth: true
+        url: "http://127.0.0.1:{{ jenkins_port | default(8080) }}/job/swarm-acceptance/lastBuild/api/json?tree=building,result,builtOn"
+        return_content: true
+      register: swarm_build
+      changed_when: false
+      no_log: true
+      until:
+        - swarm_build.status == 200
+        - swarm_build.json.building == false
+      retries: 30
+      delay: 10
+
+- name: Verify | Agent-side join and service state
+  hosts: agents
+  gather_facts: true
+  tasks:
+    - name: Verify | Assert agent joined the master and is online with executors
+      vars:
+        __my_computer: "{{ hostvars['jenkins-master'].swarm_computers.json.computer
+          | selectattr('displayName', '==', ansible_nodename) | list }}"
+      ansible.builtin.assert:
+        that:
+          - __my_computer | length == 1
+          - not __my_computer[0].offline
+          - __my_computer[0].numExecutors | int >= 1
+        fail_msg: "{{ ansible_nodename }} did not join the master (or is offline)"
+        success_msg: "{{ ansible_nodename }} joined the master: online, {{ __my_computer[0].numExecutors }} executor(s)"
+
+    - name: Verify | Assert the acceptance build ran SUCCESS on a swarm agent
+      vars:
+        __swarm_agent_names: "{{ groups['agents'] | map('extract', hostvars, 'ansible_nodename') | list }}"
+        __swarm_build: "{{ hostvars['jenkins-master'].swarm_build.json }}"
+      ansible.builtin.assert:
+        that:
+          - __swarm_build.result == 'SUCCESS'
+          - __swarm_build.builtOn in __swarm_agent_names
+        fail_msg: "build result {{ __swarm_build.result }} on {{ __swarm_build.builtOn }} (expected SUCCESS on one of {{ __swarm_agent_names }})"
+        success_msg: "executor round-trip proven: build {{ __swarm_build.result }} on {{ __swarm_build.builtOn }}"
+      run_once: true
+
+    - name: Verify | Report installed java version
+      ansible.builtin.command: /usr/bin/java -version
+      register: swarm_java_version
+      changed_when: false
+
+    - name: Verify | Show java version
+      ansible.builtin.debug:
+        msg: "{{ swarm_java_version.stderr | default(swarm_java_version.stdout) }}"
+
+    - name: Verify | Assert java meets the current client floor (17)
+      ansible.builtin.assert:
+        that:
+          - swarm_java_version.stderr | default('') is match('.*version "[0-9]+')
+          - ((swarm_java_version.stderr | default('')).split('"')[1].split('.')[0] | int) >= 17
+        fail_msg: "installed java is below the swarm client floor of 17"
+        success_msg: "java satisfies the swarm client floor of 17"
+
+    - name: Verify | Locate the installed swarm client jar
+      ansible.builtin.find:
+        paths: /opt/jenkins
+        patterns: 'swarm-client-*.jar'
+        file_type: file
+      register: swarm_jar_found
+      changed_when: false
+
+    - name: Verify | Extract swarm client version from the jar metadata
+      ansible.builtin.command: >-
+        python3 -c "import zipfile;props=dict(l.split('=',1) for l in
+        zipfile.ZipFile('{{ swarm_jar_found.files[0].path }}').read('META-INF/maven/org.jenkins-ci.plugins/swarm-client/pom.properties').decode().splitlines()
+        if '=' in l);print(props['version'])"
+      register: swarm_jar_version
+      changed_when: false
+
+    - name: Verify | Assert jar filename and embedded metadata agree (download pin held)
+      vars:
+        __swarm_filename_version: "{{ swarm_jar_found.files[0].path.split('/')[-1].split('swarm-client-')[1].removesuffix('.jar') }}"
+      ansible.builtin.assert:
+        that:
+          - swarm_jar_found.files | length == 1
+          - swarm_jar_version.stdout | trim == __swarm_filename_version
+        fail_msg: "jar metadata {{ swarm_jar_version.stdout | trim }} != pinned filename {{ __swarm_filename_version }}"
+        success_msg: "swarm client jar {{ __swarm_filename_version }} verified (filename matches embedded maven metadata)"
+
+    - name: Verify | Assert swarm-client service enabled (systemd)
+      ansible.builtin.command: systemctl is-enabled swarm-client
+      register: swarm_enabled
+      changed_when: false
+      when: ansible_service_mgr == "systemd"
+
+    - name: Verify | Assert swarm-client service running (systemd)
+      ansible.builtin.command: systemctl is-active swarm-client
+      register: swarm_active
+      changed_when: false
+      when: ansible_service_mgr == "systemd"
+
+    - name: Verify | Assert systemd asserts hold
+      ansible.builtin.assert:
+        that:
+          - swarm_enabled.stdout | trim == 'enabled'
+          - swarm_active.stdout | trim == 'active'
+        fail_msg: "swarm-client systemd service not enabled/running"
+        success_msg: "swarm-client systemd service enabled and running"
+      when: ansible_service_mgr == "systemd"
+
+    - name: Verify | Assert swarm-client service started (OpenRC)
+      ansible.builtin.command: rc-service swarm-client status
+      register: swarm_openrc_status
+      changed_when: false
+      when: ansible_service_mgr == "openrc"
+      become: true
+
+    - name: Verify | Assert swarm-client in the default runlevel (OpenRC)
+      ansible.builtin.command: rc-update show default
+      register: swarm_openrc_enabled
+      changed_when: false
+      when: ansible_service_mgr == "openrc"
+      become: true
+
+    - name: Verify | Assert OpenRC asserts hold
+      ansible.builtin.assert:
+        that:
+          - swarm_openrc_status.rc == 0
+          - "'swarm-client' in swarm_openrc_enabled.stdout"
+        fail_msg: "swarm-client OpenRC service not started/enabled"
+        success_msg: "swarm-client OpenRC service started and in the default runlevel"
+      when: ansible_service_mgr == "openrc"
+
+    - name: Verify | Restart swarm client (restart-safe proof)
+      ansible.builtin.service:
+        name: swarm-client
+        state: restarted
+      become: true
+      when: docker_test is not defined
+
+    - name: Verify | Assert agent rejoined the master after restart
+      ansible.builtin.uri:
+        user: "{{ jenkins_master_admin_user }}"
+        password: "{{ jenkins_master_admin_password }}"
+        force_basic_auth: true
+        url: "http://{{ hostvars['jenkins-master'].ansible_host }}:{{ hostvars['jenkins-master'].jenkins_port | default(8080) }}/computer/api/json?tree=computer[displayName,offline]"
+        return_content: true
+      register: swarm_rejoin
+      changed_when: false
+      until:
+        - swarm_rejoin.status == 200
+        - (swarm_rejoin.content | from_json).computer
+          | selectattr('displayName', '==', ansible_nodename) | map(attribute='offline') | list == [false]
+      retries: 36
+      delay: 10
+      when: docker_test is not defined

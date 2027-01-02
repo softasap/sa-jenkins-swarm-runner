@@ -4,11 +4,18 @@ Description=Jenkins swarm client
 [Service]
 Type=simple
 User={{ agent_user }}
-ExecStart=/usr/bin/java -jar {{agent_install_dir}}/swarm-client-{{agent_version}}.jar -master "{{cd_address}}" -executors {{cd_slave_executors}} -fsroot {{agent_install_dir}} -username "{{cd_user}}" -password "{{cd_pwd}}" -labels {{cd_env | default('unknownenv')}} -name $HOSTNAME {{agent_extra_params}}
+WorkingDirectory={{ agent_install_dir }}
+ExecStart=/usr/bin/java $JAVA_OPTS -jar {{ agent_install_dir }}/swarm-client-{{ agent_version }}.jar -master "{{ cd_address }}" -executors {{ cd_slave_executors }} -fsroot {{ agent_install_dir }} -username "{{ cd_user }}" -password "{{ cd_pwd }}" -labels {{ cd_env | default('unknownenv') }} -name $HOSTNAME {{ agent_extra_params }}
 Environment=HOSTNAME={{ ansible_nodename }}
-Environment=HOME={{agent_install_dir}}
-Environment=JAVA_OPTS="-Xmx2048M -Dfile.encoding=utf8"
+Environment=HOME={{ agent_install_dir }}
+# legacy unit declared JAVA_OPTS but never used it; systemd expands $JAVA_OPTS
+# in ExecStart, so the jvm args actually apply now. The client tmpdir is
+# pinned to a disk-backed dir: Jenkins's TemporarySpaceMonitor (1 GiB
+# threshold) marks agents offline when java.io.tmpdir sits on a small /tmp
+# tmpfs (debian trixie default, generic/alpine319 box — observed live).
+Environment="JAVA_OPTS=-Xmx2048M -Dfile.encoding=UTF-8 -Djava.io.tmpdir={{ agent_install_dir }}/tmp"
 Restart=always
+RestartSec=10
 
 [Install]
 WantedBy=multi-user.target

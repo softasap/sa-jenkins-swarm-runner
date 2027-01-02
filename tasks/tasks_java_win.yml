@@ -1,10 +1,12 @@
 ---
+# Windows branch — kept per the sa-node-nvm precedent: FQCN-upgraded,
+# untestable-by-design in the molecule matrix (no Windows infra; the cChoco
+# DSC resource must already exist on the target, see sa-box-bootstrap-win).
+- name: Java | Install package
+  ansible.windows.win_dsc:
+    resource_name: cChocoPackageInstaller
+    Name: "jdk{{ java_version | default(21) }}"
+    DependsOn: "[cChocoInstaller]installChoco"
 
-  - name: Java | Install package
-    win_dsc:
-      resource_name: cChocoPackageInstaller
-      Name: "jdk{{ java_version | default(8) }}"
-      DependsOn: "[cChocoInstaller]installChoco"
-
-  - name: Java | Add java to path
-    script: files/windows/java_dsc.ps1
+- name: Java | Add java to path
+  ansible.windows.win_shell: "{{ role_path }}/files/windows/java_dsc.ps1"
